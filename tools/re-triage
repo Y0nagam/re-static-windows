@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# re-triage <file|dir> [--deep]
+# Vetted first pass for static RE of Windows binaries. Prints a COMPACT summary to stdout,
+# writes full tool output to <engagement>/re/<name>/ (or ./re/<name>/ outside an engagement).
+# Does not execute the target. Safe to re-run.
+set -u
+export PATH=$HOME/.local/bin:$HOME/.dotnet:$PATH
+export DOTNET_ROOT=$HOME/.dotnet
+T=${1:?usage: re-triage <file|dir> [--deep]}; DEEP=${2:-}
+T=$(readlink -f "$T")
+
+if [ -d "$T" ]; then
+  echo "== directory $T: executables and libraries"
+  find "$T" -type f \( -iname '*.exe' -o -iname '*.dll' -o -iname '*.sys' -o -iname '*.pyd' \) -printf '%s\t%p\n' | sort -rn | head -40
+  echo "-> run: re-triage <file> on the main executable first"
+  exit 0
+fi
+
+base=$(basename "$T"); eng=$(pwd)
+case "$T" in "$HOME"/engagements/*) eng=$(echo "$T" | cut -d/ -f1-5);; esac
+OUT="$eng/re/$base"; mkdir -p "$OUT"
+
+echo "== $base"
+echo "sha256: $(sha256sum "$T" | cut -d' ' -f1)   size: $(stat -c %s "$T")"
+echo "file:   $(file -b "$T")"
+diec "$T" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' > "$OUT/diec.txt"
+echo "diec:"; sed 's/^/  /' "$OUT/diec.txt" | head -12
+D=$(tr 'A-Z' 'a-z' < "$OUT/diec.txt")
+
+python3 -I - "$T" > "$OUT/pe.txt" 2>&1 <<'PY'
+import sys, pefile
+pe = pefile.PE(sys.argv[1], fast_load=False)
+print("machine:", hex(pe.FILE_HEADER.Machine), "imagebase:", hex(pe.OPTIONAL_HEADER.ImageBase),
+      "entry:", hex(pe.OPTIONAL_HEADER.ImageBase + pe.OPTIONAL_HEADER.AddressOfEntryPoint))
+print("sections:")
+for s in pe.sections:
+    print(f"  {s.Name.rstrip(b'\0').decode(errors='replace'):10} va={hex(pe.OPTIONAL_HEADER.ImageBase+s.VirtualAddress)} vsize={hex(s.Misc_VirtualSize)} entropy={s.get_entropy():.2f}")
+dlls = [e.dll.decode() for e in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])]
+print("imports:", ", ".join(dlls) if dlls else "(none)")
+print("dotnet:", bool(pe.OPTIONAL_HEADER.DATA_DIRECTORY[14].VirtualAddress))
+PY
+echo "pe:"; sed 's/^/  /' "$OUT/pe.txt" | head -25
+
+echo "== language path"
+if grep -q "dotnet: True" "$OUT/pe.txt" || echo "$D" | grep -q '\.net'; then
+  echo ".NET -> decompiling with ilspycmd into $OUT/ilspy/"
+  ilspycmd -p -o "$OUT/ilspy" "$T" > "$OUT/ilspy.log" 2>&1; echo "  ilspycmd rc=$?"
+  echo "  types (first 40):"; ilspycmd -l c "$T" 2>/dev/null | head -40 | sed 's/^/    /'
+  echo "-> next: grep -rniE 'licen|serial|key|activat|valid|trial' $OUT/ilspy --include=*.cs | head"
+elif echo "$D" | grep -qE 'golang|compiler: go'; then
+  echo "Go -> GoReSym into $OUT/goresym.json"
+  GoReSym -t -d -p "$T" > "$OUT/goresym.json" 2>"$OUT/goresym.err"; echo "  GoReSym rc=$?"
+  python3 -I -c '
+import json,sys
+d=json.load(open(sys.argv[1]))
+print("  go version:", d.get("Version"))
+uf=d.get("UserFunctions") or []
+std=("internal/","runtime","sync","vendor/","type:","go:")
+own=[f for f in uf if f["FullName"].startswith("main.")]+[f for f in uf if not f["FullName"].startswith(("main.",)+std)]
+print("  user functions: %d total, %d after dropping Go runtime/internal (main.* first):" % (len(uf), len(own)))
+for f in own[:60]: print("    %s  %s" % (hex(f["Start"]), f["FullName"]))
+' "$OUT/goresym.json" 2>&1
+  echo "-> next: decompile the user functions by ADDRESS via mcp__ghidra__decompile_function (Ghidra names in stripped Go are FUN_xxx)"
+elif echo "$D" | grep -qE 'pyinstaller|python'; then
+  echo "PyInstaller/Python -> extracting into $OUT/pyx/"
+  ( cd "$OUT" && python3 ~/.local/bin/pyinstxtractor.py "$T" > pyinstxtractor.log 2>&1 ); echo "  rc=$? (see $OUT/pyinstxtractor.log)"
+  echo "-> next: pycdc on the entry .pyc listed in pyinstxtractor.log"
+elif echo "$D" | grep -qiE 'packer|protector|upx|themida|vmprotect|enigma|aspack|obsidium'; then
+  echo "PACKED/PROTECTED -> report the packer as finding #1. UPX only: upx -d -o $OUT/unpacked.exe (copy, never in place)"
+else
+  echo "native (C/C++/Delphi/Rust...) -> Ghidra: import, then search_strings for UI/error text, list_xrefs, decompile"
+fi
+
+echo "== strings of interest (static, first 30)"
+strings -a -n 6 "$T" > "$OUT/strings.txt"; strings -a -n 6 -el "$T" >> "$OUT/strings.txt"
+grep -aoiE '.{0,40}(licen|serial n|serial k|activat|registration|trial|expired|hwid|product key|wrong key|invalid key).{0,40}' "$OUT/strings.txt" \
+  | grep -avE 'struct \{|runtime\.|reflect\.|unicode\.|Cert[A-Z]|abi\.' | sort -u | head -30 | sed 's/^/  /'
+
+if [ "$DEEP" = "--deep" ]; then
+  echo "== deep: capa + floss (slow)"
+  timeout 600 capa -q -r ~/tools/re/capa-rules "$T" > "$OUT/capa.txt" 2>&1; echo "  capa rc=$? -> $OUT/capa.txt"
+  timeout 600 floss -q --only decoded stack tight "$T" > "$OUT/floss.txt" 2>&1; echo "  floss rc=$? -> $OUT/floss.txt"
+fi
+echo "== strings with virtual addresses (rabin2 -z, data sections) -> $OUT/strings_va.txt"
+rabin2 -z "$T" 2>/dev/null | awk 'NR>2 {va=$3; $1=$2=$3=$4=$5=$6=$7=""; sub(/^ +/,""); print va"\t"$0}' > "$OUT/strings_va.txt"
+grep -aiE 'licen|serial|activat|registration|trial|expired|hwid|product key|invalid key' "$OUT/strings_va.txt" | cut -c1-140 | head -25 | sed 's/^/  /'
+echo "  -> code that uses a string: mcp__ghidra__list_xrefs {name_or_address: <va>} (works before string indexing finishes)"
+echo "== full output in $OUT"
